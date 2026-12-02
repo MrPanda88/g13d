@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import threading
 from importlib.resources import files
+from pathlib import Path
 
 import gi
 
@@ -18,12 +19,13 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
 
 from g13d import __version__  # noqa: E402
-from g13d.config.appicons import find_icon, is_auto_icon  # noqa: E402
+from g13d.config.appicons import find_icon, is_auto_icon, steam_appid_for  # noqa: E402
 from g13d.config.library import LibraryEntry  # noqa: E402
 from g13d.config.loader import ConfigStore  # noqa: E402
 from g13d.config.macro import Macro  # noqa: E402
 from g13d.config.model import GUI_LAYOUTS, MODES, Action, Profile, Settings, order_profiles  # noqa: E402
 from g13d.config.scope import ProfileScope  # noqa: E402
+from g13d.config.transfer import Incoming, TransferError, export_profiles, read_file, save_incoming  # noqa: E402
 
 from .action_editor import ActionEditor  # noqa: E402
 from .widgets import end_edit_on_click, focus_entry  # noqa: E402
@@ -38,6 +40,8 @@ from .macros_page import MacroEditor, MacrosPage, confirm_delete_macro, unique_m
 from .profiles_ui import ProfilesBar, ProfilesSidebar  # noqa: E402
 from .profiles_ui import APP_ICON  # noqa: E402
 from .stick_page import StickPage  # noqa: E402
+from .transfer_ui import ExportDialog, ImportDialog, choose_import_files, save_archive  # noqa: E402
+from .find_ui import FindDialog  # noqa: E402
 
 log = logging.getLogger(__name__)
 
@@ -280,8 +284,15 @@ class MainWindow(Adw.ApplicationWindow):
         layout.append("LGS", "app.layout::lgs")
         layout.append("GTK", "app.layout::gtk")
         menu.append_submenu("Layout", layout)
-        menu.append("Reload configuration", "app.reload")
-        menu.append("Open configuration folder", "app.open-config")
+        transfer = Gio.Menu()
+        transfer.append("Find a key…", "app.find-key")
+        transfer.append("Import profiles…", "app.import-profiles")
+        transfer.append("Export profiles…", "app.export-profiles")
+        menu.append_section(None, transfer)
+        config = Gio.Menu()
+        config.append("Reload configuration", "app.reload")
+        config.append("Open configuration folder", "app.open-config")
+        menu.append_section(None, config)
         menu.append("About", "app.about")
         return menu
 
@@ -361,6 +372,8 @@ class MainWindow(Adw.ApplicationWindow):
                 self._new_profile_dialog()
             case "duplicate" if prof:
                 self._ask_name("Duplicate profile", f"{prof.name} copy", lambda n: self._create(prof.copy(n)))
+            case "export" if prof:
+                save_archive(self, f"{prof.name}.zip", lambda path: self._export([prof], path))
             case "rename" if prof:
                 self._rename_profile(prof)
             case "delete" if prof:
@@ -437,7 +450,7 @@ class MainWindow(Adw.ApplicationWindow):
         AppDialog(prof, self._client, save, self.toast).present(self)
 
     def _find_icon(self, prof: Profile, steam_appid: int | None = None, manual: bool = False) -> None:
-        """Look up the linked application's icon in a thread (files + Steam's CDN). Automatic lookups keep an icon
+        """Look up the linked application's icon in a thread (local files only). Automatic lookups keep an icon
         the user chose; the menu command replaces it."""
         rule, name = prof.app, prof.name
         if not rule:
@@ -505,10 +518,72 @@ class MainWindow(Adw.ApplicationWindow):
             except GLib.Error:
                 return
             if f is not None and f.get_path():
-                prof.icon = f.get_path()
+                try:
+                    prof.icon = self._store.keep_chosen_icon(Path(f.get_path()), prof.name)
+                except OSError as e:
+                    self.toast(f"Could not use this image: {e.strerror or e}")
+                    return
                 self._store.save_profile(prof)
                 self._rebuild_list()
         dlg.open(self, None, done)
+
+    # ---- import / export ------------------------------------------------------------------
+    def export_profiles(self) -> None:
+        ExportDialog(self, [self._profiles[n] for n in self._ordered()], self._export)
+
+    def _export(self, profiles: list[Profile], path: Path) -> None:
+        try:
+            export_profiles(profiles, path, self._library, self._store.load_macros(), self._store.icons_dir)
+        except OSError as e:
+            self.toast(f"Could not write {path.name}: {e.strerror or e}")
+            return
+        self.toast(f"Exported “{profiles[0].name}” to {path.name}" if len(profiles) == 1
+                   else f"Exported {len(profiles)} profiles to {path.name}")
+
+    def import_profiles(self, paths: list[Path] | None = None) -> None:
+        """Choose files (or take `paths`), show what they hold, import what the user keeps."""
+        if paths is None:
+            choose_import_files(self, self.import_profiles)
+            return
+        items, errors = [], []
+        for path in paths:
+            try:
+                items += read_file(path)
+            except TransferError as e:
+                errors.append(str(e))
+        ImportDialog(self, items, errors, set(self._profiles), self._import)
+
+    def _import(self, plan: list[tuple[Incoming, str]]) -> None:
+        if not plan:
+            return
+        names = []
+        for item, name in plan:
+            save_incoming(self._store, item, name)
+            names.append(name)
+        self.reload_all()
+        self._select_profile(names[0], activate=False)
+        self.toast(f"Imported “{names[0]}”" if len(names) == 1 else f"Imported {len(names)} profiles")
+        for item, name in plan:
+            prof = self._profiles.get(name)
+            if prof is None:
+                continue
+            if prof.app and not prof.icon:
+                self._find_icon(prof)
+            elif not prof.app and item.steam_names:
+                self._link_steam_game(name, item.steam_names)
+
+    def _link_steam_game(self, name: str, names: list[str]) -> None:
+        """An imported LGS profile: find its Steam game among the installed ones in a thread, link it, then its icon."""
+        def done(appid: int | None) -> bool:
+            prof = self._profiles.get(name)
+            if appid is None or prof is None or prof.app:
+                return False
+            prof.app = f"steam_app_{appid}"
+            self._store.save_profile(prof)
+            self._schedule_reload()
+            self._find_icon(prof, steam_appid=appid)
+            return False
+        threading.Thread(target=lambda: GLib.idle_add(done, steam_appid_for(names)), daemon=True).start()
 
     def _create(self, prof: Profile) -> None:
         self._store.save_profile(prof)
@@ -885,6 +960,28 @@ class MainWindow(Adw.ApplicationWindow):
         self._mode = mode
         self._keys.set_mode(mode)
         self._lcd.set_mode(mode)
+
+    def find_key(self) -> None:
+        """Which key does X? In the selected profile, or all of them; a result opens its profile and mode, the key
+        blinks."""
+        FindDialog([self._profiles[n] for n in self._ordered()], self._profile.name if self._profile else "",
+                   self._library, self._go_to_binding).present(self)
+
+    def _go_to_binding(self, hit) -> None:
+        if hit.profile not in self._profiles:
+            return
+        if self._editing_macro_lgs():
+            self._close_macro()
+        self._select_profile(hit.profile, activate=False)
+        self.show_tab("keys")
+        self.show_mode(hit.mode)
+
+        def blink(n: int) -> bool:
+            self._keys.set_pressed(hit.control, n % 2 == 0)
+            if n < 5:
+                GLib.timeout_add(260, blink, n + 1)
+            return False
+        blink(0)
 
     def open_profiles_grid(self) -> None:
         if isinstance(self._profiles_ui, ProfilesBar):

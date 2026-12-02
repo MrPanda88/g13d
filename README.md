@@ -130,8 +130,9 @@ thing off.
 
 Linking an application also fetches its **icon** for the profile tile (kept in `~/.config/g13d/icons/`;
 an icon you chose yourself is never replaced). Steam games (`steam_app_<id>`, or any game started by
-Steam) get their client icon from Steam's local cache, else from Steam's CDN; other applications get
-the icon of their desktop entry. Right-click → *Find icon* runs the lookup again.
+Steam) get their client icon from Steam's local cache (a game Steam has never shown has none yet);
+other applications get the icon of their desktop entry. Right-click → *Find icon* runs the lookup again.
+g13d never goes on the network.
 
 A **locked** profile (right-click → *Lock*, `g13ctl lock NAME`, or LCD 4 on the profiles page) is
 activated and kept whatever the focused application; one profile at most is locked, switching to
@@ -206,7 +207,8 @@ In both:
   - Drag to reorder (the LCD and `g13ctl` follow); the LGS strip scrolls with the wheel and while dragging near its ends,
     and its grid button shows every profile at once, with the same commands
   - Click one to activate it on the device
-  - Right-click (or the pencil button in the GTK sidebar) for rename / duplicate / icon / default / delete
+  - Right-click (or the pencil button in the GTK sidebar) for rename / duplicate / export / icon / default / delete
+  - ☰ → **Import profiles…** / **Export profiles…** (see below)
   - The star marks the profile loaded at startup
   - The GUI follows profile and mode switches made on the G13
 - **Keys**:
@@ -214,6 +216,9 @@ In both:
   - The editor has an Unassign button too). Keys are learned by pressing them (Esc included). A key shows the name of its assignment (as listed in the library)
   - Its tooltip shows what the key prints with your real layout
   - Keys light up when pressed on the device
+  - ☰ → **Find a key…** (Ctrl+F, or `g13ctl find TEXT`): which key does it? Type an assignment name, a key or a
+    macro name to list every key bound to it in the profile shown (tick *All profiles* for every one), in every
+    mode; a result opens it and the key blinks
 - **Stick**:
   - Keys / pointer / scroll / passthrough, dead zone, speeds
 <img width="1110" height="603" alt="image" src="https://github.com/user-attachments/assets/29f9ab78-5762-4fbe-aad2-6791493bd1c1" />
@@ -237,7 +242,13 @@ In both:
     - Recording replaces the steps (togglable)
   - Add key or mouse steps by hand
   - Edit delays
+  - A press and its release show as one **Hold** row ("Hold Shift for 140 ms"), with the keys pressed meanwhile on
+    rows under it; it moves, copies and goes away with them. Add step → *Hold a key…* adds one (press, wait,
+    release); select steps, then right-click → *Hold a key around…* to hold a key during them
   - Drag to reorder
+  - Click a step to select it (click again to unselect), Shift+click for a range, Ctrl+click to add or remove one;
+    then remove (Delete), copy (Ctrl+C), cut (Ctrl+X), paste after them (Ctrl+V, also into another macro) or
+    duplicate them (Ctrl+D), from the keyboard, the buttons over the list or the right-click menu
   - Add before/after with right click
   - Replace key by clicking it
   - Undo/Redo
@@ -260,12 +271,33 @@ shared by every profile (marked with a globe). Configurations from before 1.5 (o
 `macros/`) are converted once: each profile gets the names and macros it uses, the old files are kept as
 `*.pre-1.5`.
 
+## Import and export
+
+☰ → **Export profiles…** writes the profiles you tick into one zip file (right-click a profile → Export… for a single
+one). Each profile goes with its assignment names, its macros, the global names and macros its keys use, and its icon,
+so the file is complete on another machine.
+
+☰ → **Import profiles…** takes one or several files at once and lists the profiles they hold before importing:
+
+- g13d exports (`.zip`) and single profile files (`.toml`, as in `~/.config/g13d/profiles/`)
+- **Logitech Gaming Software** profiles (`.xml`: LGS exports, or the files in its profiles folder on Windows). The
+  G13 assignments of each mode, the commands they use and the G13 backlight are converted; LGS command names name
+  the keys. Keys are read as physical positions, so they stay where they were on Windows whatever the keyboard
+  layout. Commands with no equivalent (LGS shared commands missing from the file, scripts, shortcuts to programs)
+  are left out and listed (ⓘ). A profile made for a Steam game that is installed is linked to it and gets its icon;
+  for a game that is not installed, link it yourself (right-click → Application…).
+
+A profile with the name of an existing one is imported under a new name, or replaces it if you choose so.
+
 ## CLI
 
 ```
 g13ctl status | profiles | profile NAME | mode 1..3 | backlight R G B | macros | macro-run NAME | macro-stop
 g13ctl lcd-page NAME|next|prev | lcd-text "message" [-s 5]  (-s 0: persistent text page) | reload | watch | diagnose
 g13ctl apps | capture PROFILE | lock [PROFILE]       (per-application profiles)
+g13ctl find TEXT                                      (which key does it, in every profile)
+g13ctl export OUT.zip [PROFILE...]                    (all profiles when none is named)
+g13ctl import FILE... [--replace]                     (.zip, .toml, LGS .xml)
 ```
 
 ## D-Bus
@@ -276,6 +308,29 @@ Service `org.g13d`, object `/org/g13d/Daemon`, interface `org.g13d.Daemon`: prop
 `SetMode`, `ReloadConfig`, `SetBacklight`, `LcdPage`, `LcdText`, `RunMacro`, `StopMacros`, `SetRecording`,
 `GetStatus`; signals
 `ProfileChanged`, `ModeChanged`, `DeviceChanged`, `KeyEvent`, `RecordingChanged`, `LcdPageChanged`.
+
+## Privacy and security
+
+- **No network.** g13d never connects anywhere: application icons come from local files only (icon themes, Steam's
+  local cache, desktop entries).
+- **Your configuration is private**: `~/.config/g13d` is readable by your account only (folders 0700, files 0600;
+  an older configuration is tightened at startup), and so are exports. Recorded macros are plain text: do not
+  record passwords, they would also go into exports.
+- **Focused window.** The GNOME Shell extension tells the daemon which application has the focus (its window class
+  and application id, never the window title). It answers only the g13d daemon and sends focus changes to it alone,
+  so other programs on the session bus cannot follow which windows you use. To tell a Steam game, the daemon reads
+  the focused process's `SteamAppId` / `SteamGameId` from `/proc/<pid>/environ`; the rest of that environment is
+  dropped while reading and nothing is stored.
+- **Imported profiles** are listed before importing, with what deserves a look (a rule applying to every
+  application, macros or keys pressing Enter after typed keys, Ctrl+Alt or Super). An imported profile never keeps
+  an icon path; an export only carries icons kept in g13d's own folder.
+- **D-Bus API** (`org.g13d`, below): like any session service, every program running in your session can call it:
+  switch profile or mode, show LCD text, run your macros, and watch `KeyEvent` (G13 key presses, which the GUI uses
+  to light the keys). Programs in a Flatpak sandbox cannot, unless given access to `org.g13d`.
+- **Input injection.** The udev rule gives the user at the seat access to `/dev/uinput` (the virtual keyboard and
+  mouse that type your bindings and macros): any program you run could use it to type keys, as with other input
+  tools that rely on it (ydotool, input remappers). The G13's LED brightness and colour files are writable by every
+  local account (sysfs attributes cannot carry per-user permissions).
 
 ## Hardware notes
 

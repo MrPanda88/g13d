@@ -22,6 +22,7 @@ import tomllib
 from pathlib import Path
 
 from . import tomlout
+from .private import copy_private, private_dir, secure_tree, write_private
 from .defaults import default_profile
 from .library import ActionLibrary
 from .macro import EXAMPLE_MACRO_TOML, Macro
@@ -57,7 +58,7 @@ class ConfigStore:
             return Settings.from_toml(tomllib.load(f))
 
     def save_settings(self, s: Settings) -> None:
-        self.root.mkdir(parents=True, exist_ok=True)
+        private_dir(self.root)
         _atomic_write(self.root / "config.toml", tomlout.dumps(s.to_toml()))
 
     # ---- runtime state ------------------------------------------------
@@ -69,14 +70,16 @@ class ConfigStore:
             return {}
 
     def save_state(self, state: dict) -> None:
-        self.root.mkdir(parents=True, exist_ok=True)
+        private_dir(self.root)
         _atomic_write(self.root / "state.json", json.dumps(state, indent=1))
 
     # ---- profiles -----------------------------------------------------
     def ensure_defaults(self) -> None:
-        """Create the directory tree and a Default profile (with the example macro) on first run."""
-        self.profiles_dir.mkdir(parents=True, exist_ok=True)
-        self.macros_dir.mkdir(parents=True, exist_ok=True)
+        """Create the directory tree and a Default profile (with the example macro) on first run; keep the tree
+        private to its user."""
+        secure_tree(self.root)
+        private_dir(self.profiles_dir)
+        private_dir(self.macros_dir)
         if not any(self.profiles_dir.glob("*.toml")):
             prof = default_profile()
             example = Macro.from_toml(tomllib.loads(EXAMPLE_MACRO_TOML))
@@ -148,10 +151,19 @@ class ConfigStore:
         return self.profiles_dir / f"{safe_stem(name)}.toml"
 
     def save_profile(self, prof: Profile) -> Path:
-        self.profiles_dir.mkdir(parents=True, exist_ok=True)
+        private_dir(self.profiles_dir)
         path = self.profile_path(prof.name)
         _atomic_write(path, tomlout.dumps(prof.to_toml()))
         return path
+
+    def keep_chosen_icon(self, src: Path, name: str) -> str:
+        """A copy, under icons/chosen/, of an image the user picked for profile `name` (exports carry only icons
+        kept in icons/). An image already there is used as is."""
+        if src.resolve().is_relative_to(self.icons_dir.resolve()):
+            return str(src)
+        dest = private_dir(self.icons_dir / "chosen") / f"{safe_stem(name)}{src.suffix.lower()}"
+        copy_private(src, dest)
+        return str(dest)
 
     def delete_profile(self, name: str) -> None:
         path = self.profile_path(name)
@@ -172,7 +184,7 @@ class ConfigStore:
             return ActionLibrary()
 
     def save_library(self, lib: ActionLibrary) -> None:
-        self.global_dir.mkdir(parents=True, exist_ok=True)
+        private_dir(self.global_dir)
         _atomic_write(self.global_dir / "actions.toml", tomlout.dumps(lib.to_toml()))
 
     # ---- global macros ------------------------------------------------
@@ -197,7 +209,7 @@ class ConfigStore:
         return self.macros_dir / f"{safe_stem(name)}.toml"
 
     def save_macro(self, macro: Macro) -> Path:
-        self.macros_dir.mkdir(parents=True, exist_ok=True)
+        private_dir(self.macros_dir)
         path = self.macro_path(macro.name)
         _atomic_write(path, tomlout.dumps(macro.to_toml()))
         return path
@@ -209,6 +221,4 @@ class ConfigStore:
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text)
-    os.replace(tmp, path)
+    write_private(path, text)

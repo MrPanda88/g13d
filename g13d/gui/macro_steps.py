@@ -5,7 +5,8 @@ icons    system icons in coloured badges (go-bottom = press onto a key, go-top =
 timeline flow + a piano-roll of the macro (one lane per key, bars from press to release) and its total duration
 
 In every style a key is a keycap in its own colour (a press and its release match at a glance) that can be clicked
-to change the key, and a coloured stripe tells press / release / tap apart.
+to change the key, and a coloured stripe tells press / release / tap apart. A press and its release are one Hold row
+(config/macro_edit.rows): its duration, and the keys pressed meanwhile on rows of their own under it.
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gtk  # noqa: E402
 
 from g13d.config.macro import Step  # noqa: E402
-from g13d.config.macro_edit import merge_taps  # noqa: E402
+from g13d.config.macro_edit import Row, merge_taps  # noqa: E402
 from g13d.config.model import MACRO_STYLES  # noqa: E402
 
 from .dnd import make_reorderable  # noqa: E402
@@ -31,8 +32,9 @@ STYLE_LABELS = {"flow": "Flow", "icons": "Icons", "timeline": "Timeline"}
 assert tuple(STYLE_LABELS) == MACRO_STYLES
 
 KIND_RGB = {"press": (0.21, 0.52, 0.89), "release": (0.90, 0.38, 0.0), "tap": (0.57, 0.25, 0.67),
-            "delay": (0.5, 0.5, 0.5)}
-KIND_WORD = {"press": "Press", "release": "Release", "tap": "Tap", "delay": "Wait"}
+            "delay": (0.5, 0.5, 0.5), "hold": (0.13, 0.56, 0.64)}
+KIND_WORD = {"press": "Press", "release": "Release", "tap": "Tap", "delay": "Wait", "hold": "Hold"}
+INDENT = 28                     # px per level: the keys pressed during a hold sit under it
 
 CSS = """
 .g13-badge-kind { border-radius: 99px; padding: 6px; min-width: 20px; min-height: 20px; color: white; }
@@ -40,6 +42,11 @@ CSS = """
 .g13-badge-release { background: #e66100; }
 .g13-badge-tap { background: #9141ac; }
 .g13-badge-delay { background: alpha(@view_fg_color, 0.15); color: @view_fg_color; }
+.g13-badge-hold { background: #2190a4; }
+.g13-stripe-hold { box-shadow: inset 4px 0 0 0 #2190a4; }
+.g13-hold-for { font-variant-numeric: tabular-nums; }
+row.g13-selected { background: alpha(@accent_bg_color, 0.22); }
+row.g13-selected-inside { background: alpha(@accent_bg_color, 0.10); }
 .g13-stripe-press { box-shadow: inset 4px 0 0 0 #3584e4; }
 .g13-stripe-release { box-shadow: inset 4px 0 0 0 #e66100; }
 .g13-stripe-tap { box-shadow: inset 4px 0 0 0 #9141ac; }
@@ -55,7 +62,7 @@ row.g13-wait-row spinbutton > button, row.g13-wait-row > box.header button { min
 # the insertion mark: an accent line under (after) or over (before) a row, on top of its kind stripe
 for _cls, _y in (("after", "-3px"), ("before", "3px")):
     CSS += f"row.g13-insert-{_cls} {{ box-shadow: inset 0 {_y} 0 0 @accent_bg_color; }}\n"
-    for _kind, _rgb in (("press", "#3584e4"), ("release", "#e66100"), ("tap", "#9141ac")):
+    for _kind, _rgb in (("press", "#3584e4"), ("release", "#e66100"), ("tap", "#9141ac"), ("hold", "#2190a4")):
         CSS += (f"row.g13-stripe-{_kind}.g13-insert-{_cls} {{ box-shadow: inset 4px 0 0 0 {_rgb}, "
                 f"inset 0 {_y} 0 0 @accent_bg_color; }}\n")
 _css_done = False
@@ -104,22 +111,32 @@ class StepGlyph(Gtk.DrawingArea):
             self._stopwatch(cr, w, h, fg)
             return
         mouse = self._step.key.startswith("BTN_")
-        # the key (or the mouse) on the bottom half
+        # the key (or the mouse) on the bottom half; held down, it is filled
         cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.85)
         cr.set_line_width(2)
         if mouse:
             _round_rect(cr, w * 0.3, h * 0.5, w * 0.4, h * 0.46, w * 0.2)
-            cr.stroke()
-            cr.move_to(w * 0.5, h * 0.5)
-            cr.line_to(w * 0.5, h * 0.7)
-            cr.stroke()
         else:
             _round_rect(cr, w * 0.14, h * 0.62, w * 0.72, h * 0.32, 4)
+        if kind == "hold":
+            cr.save()
+            cr.set_source_rgba(r, g, b, 0.45)
+            cr.fill_preserve()
+            cr.restore()
+        cr.stroke()
+        if mouse:
+            cr.move_to(w * 0.5, h * 0.5)
+            cr.line_to(w * 0.5, h * 0.7)
             cr.stroke()
         # the arrow above it
         cr.set_source_rgb(r, g, b)
         x = w * 0.5
-        if kind == "tap":
+        if kind == "hold":
+            # pressed and kept down: the arrow ends on a bar
+            _arrow(cr, x, h * 0.02, h * 0.46, down=True, width=w * 0.44)
+            cr.rectangle(w * 0.22, h * 0.5, w * 0.56, h * 0.07)
+            cr.fill()
+        elif kind == "tap":
             _arrow(cr, x - w * 0.15, h * 0.04, h * 0.52, down=True, width=w * 0.26)
             _arrow(cr, x + w * 0.15, h * 0.04, h * 0.52, down=False, width=w * 0.26)
         else:
@@ -246,36 +263,41 @@ class Timeline(Gtk.DrawingArea):
 
 # ---- rows ------------------------------------------------------------------------------------
 class Callbacks:
+    """What the rows ask the editor: rows are addressed by their index in the list (config/macro_edit.Row), steps
+    by their index in the macro."""
+
     def __init__(self, move: Callable[[int, int], None], remove: Callable[[int], None],
-                 set_delay: Callable[[int, int], None], change_key: Callable[[int], None]):
-        self.move, self.remove, self.set_delay, self.change_key = move, remove, set_delay, change_key
+                 set_delay: Callable[[int, int], None], change_key: Callable[[int], None],
+                 set_hold: Callable[[int, int], None]):
+        self.move, self.remove, self.set_delay, self.change_key, self.set_hold = move, remove, set_delay, change_key, set_hold
 
 
-def _move_buttons(row: Adw.ActionRow, i: int, n: int, cb: Callbacks, compact: bool = False) -> None:
-    up = Gtk.Button(icon_name="go-up-symbolic", css_classes=["flat"], valign=Gtk.Align.CENTER, sensitive=i > 0)
-    up.connect("clicked", lambda *_: cb.move(i, i - 1))
-    down = Gtk.Button(icon_name="go-down-symbolic", css_classes=["flat"], valign=Gtk.Align.CENTER, sensitive=i < n - 1)
-    down.connect("clicked", lambda *_: cb.move(i, i + 1))
+def _move_buttons(row: Adw.ActionRow, k: int, n: int, cb: Callbacks, compact: bool = False) -> None:
+    up = Gtk.Button(icon_name="go-up-symbolic", css_classes=["flat"], valign=Gtk.Align.CENTER, sensitive=k > 0)
+    up.connect("clicked", lambda *_: cb.move(k, k - 1))
+    down = Gtk.Button(icon_name="go-down-symbolic", css_classes=["flat"], valign=Gtk.Align.CENTER, sensitive=k < n - 1)
+    down.connect("clicked", lambda *_: cb.move(k, k + 1))
     rm = Gtk.Button(icon_name="edit-delete-symbolic", css_classes=["flat"], valign=Gtk.Align.CENTER, tooltip_text="Remove")
-    rm.connect("clicked", lambda *_: cb.remove(i))
+    rm.connect("clicked", lambda *_: cb.remove(k))
     for b in (up, down, rm):
         if compact:
             b.add_css_class("circular")
         row.add_suffix(b)
 
 
-def _spin(step: Step, i: int, cb: Callbacks) -> Gtk.SpinButton:
+def _spin(ms: int, on_change: Callable[[int], None]) -> Gtk.SpinButton:
     spin = Gtk.SpinButton.new_with_range(0, 60000, 10)
-    spin.set_value(step.ms)
+    spin.set_value(ms)
     spin.set_valign(Gtk.Align.CENTER)
-    spin.connect("value-changed", lambda s: cb.set_delay(i, int(s.get_value())))
+    spin.connect("value-changed", lambda s: on_change(int(s.get_value())))
     return spin
 
 
-def _keycap(step: Step, i: int, cb: Callbacks) -> Gtk.Button:
+def _keycap(step: Step, i: int, cb: Callbacks, both: bool = False) -> Gtk.Button:
     """The key, in its own colour; a click changes it (and its press / release partner)."""
     btn = Gtk.Button(label=key_label(step.key), css_classes=["g13-keycap"], valign=Gtk.Align.CENTER,
-                     tooltip_text="Change the key" + ("" if step.kind == "tap" else " (its press and release together)"))
+                     tooltip_text="Change the key" + (" (its press and release together)" if both or step.kind in
+                                                      ("press", "release") else ""))
     btn.get_child().set_use_markup(False)
     rgb = _hex(key_rgb(step.key))
     prov = Gtk.CssProvider()
@@ -285,9 +307,10 @@ def _keycap(step: Step, i: int, cb: Callbacks) -> Gtk.Button:
     return btn
 
 
-def _prefix(row: Adw.ActionRow, *widgets: Gtk.Widget, spacing: int = 10) -> None:
-    """One box for every prefix: Adw.ActionRow.add_prefix stacks them right to left."""
-    box = Gtk.Box(spacing=spacing, valign=Gtk.Align.CENTER)
+def _prefix(row: Adw.ActionRow, *widgets: Gtk.Widget, spacing: int = 10, depth: int = 0) -> None:
+    """One box for every prefix: Adw.ActionRow.add_prefix stacks them right to left. `depth` indents the row under
+    the hold it belongs to."""
+    box = Gtk.Box(spacing=spacing, valign=Gtk.Align.CENTER, margin_start=depth * INDENT)
     for w in widgets:
         box.append(w)
     row.add_prefix(box)
@@ -299,55 +322,83 @@ def _handle() -> Gtk.Image:
     return img
 
 
-def _word(step: Step) -> Gtk.Label:
-    return Gtk.Label(label=KIND_WORD[step.kind], css_classes=["g13-kind-word"], xalign=0)
+def _word(kind: str) -> Gtk.Label:
+    return Gtk.Label(label=KIND_WORD[kind], css_classes=["g13-kind-word"], xalign=0)
 
 
-def row_icons(step: Step, i: int, n: int, cb: Callbacks) -> Adw.ActionRow:
-    row = Adw.ActionRow(use_markup=False)
+def _badge(kind: str) -> Gtk.Image:
     icon = {"press": "go-bottom-symbolic", "release": "go-top-symbolic", "tap": "media-playlist-repeat-symbolic",
-            "delay": "alarm-symbolic"}[step.kind]
+            "delay": "alarm-symbolic", "hold": "changes-prevent-symbolic"}[kind]
     badge = Gtk.Image.new_from_icon_name(icon)
     badge.set_pixel_size(20)
     badge.add_css_class("g13-badge-kind")
-    badge.add_css_class("g13-badge-" + step.kind)
+    badge.add_css_class("g13-badge-" + kind)
     badge.set_valign(Gtk.Align.CENTER)
+    return badge
+
+
+def _ms(text: str) -> Gtk.Label:
+    return Gtk.Label(label=text, css_classes=["dim-label", "g13-hold-for"])
+
+
+def row_icons(step: Step, i: int, k: int, n: int, cb: Callbacks, depth: int = 0) -> Adw.ActionRow:
+    row = Adw.ActionRow(use_markup=False)
     if step.kind == "delay":
-        _prefix(row, _handle(), badge, _word(step), _spin(step, i, cb), Gtk.Label(label="ms", css_classes=["dim-label"]))
+        _prefix(row, _handle(), _badge("delay"), _word("delay"), _spin(step.ms, lambda ms: cb.set_delay(i, ms)),
+                _ms("ms"), depth=depth)
     else:
         row.add_css_class("g13-stripe-" + step.kind)
-        _prefix(row, _handle(), badge, _word(step), _keycap(step, i, cb))
-    _move_buttons(row, i, n, cb)
+        _prefix(row, _handle(), _badge(step.kind), _word(step.kind), _keycap(step, i, cb), depth=depth)
+    _move_buttons(row, k, n, cb)
     return row
 
 
-def row_flow(step: Step, i: int, n: int, cb: Callbacks) -> Adw.ActionRow:
+def row_flow(step: Step, i: int, k: int, n: int, cb: Callbacks, depth: int = 0) -> Adw.ActionRow:
     row = Adw.ActionRow(use_markup=False)
     if step.kind == "delay":
         # slim connector: indented, small, subordinate to the key rows around it
         row.add_css_class("g13-wait-row")
-        spin = _spin(step, i, cb)
+        spin = _spin(step.ms, lambda ms: cb.set_delay(i, ms))
         spin.add_css_class("flat")
         glyph = StepGlyph(step, 22)
         glyph.set_margin_start(30)
-        _prefix(row, _handle(), glyph, spin, Gtk.Label(label="ms", css_classes=["dim-label"]), spacing=6)
-        _move_buttons(row, i, n, cb, compact=True)
+        _prefix(row, _handle(), glyph, spin, _ms("ms"), spacing=6, depth=depth)
+        _move_buttons(row, k, n, cb, compact=True)
         return row
     row.add_css_class("g13-stripe-" + step.kind)
-    _prefix(row, _handle(), StepGlyph(step), _word(step), _keycap(step, i, cb))
-    _move_buttons(row, i, n, cb)
+    _prefix(row, _handle(), StepGlyph(step), _word(step.kind), _keycap(step, i, cb), depth=depth)
+    _move_buttons(row, k, n, cb)
     return row
 
 
-def render(listbox: Gtk.ListBox, steps: list[Step], cb: Callbacks, style: str) -> None:
+def row_hold(steps: list[Step], r: Row, k: int, n: int, cb: Callbacks, style: str) -> Adw.ActionRow:
+    """Hold KEY for N ms: the press and its release in one row. Without keys inside, its waits are folded into the
+    duration, edited here; with keys inside, they follow on rows of their own and the duration is their sum."""
+    press = steps[r.start]
+    row = Adw.ActionRow(use_markup=False)
+    row.add_css_class("g13-stripe-hold")
+    icon = _badge("hold") if style == "icons" else StepGlyph(Step("hold", press.key))
+    if r.keys_inside:
+        tail = [_ms(f"for {r.ms} ms" if r.ms else "while the keys below are pressed")]
+    else:
+        tail = [_ms("for"), _spin(r.ms, lambda ms: cb.set_hold(k, ms)), _ms("ms")]
+    _prefix(row, _handle(), icon, _word("hold"), _keycap(press, r.start, cb, both=True), *tail, depth=r.depth)
+    _move_buttons(row, k, n, cb)
+    return row
+
+
+def render(listbox: Gtk.ListBox, steps: list[Step], table: list[Row], cb: Callbacks, style: str) -> None:
     install_css()
     while (row := listbox.get_first_child()) is not None:
         listbox.remove(row)
     make = row_icons if style == "icons" else row_flow
-    for i, step in enumerate(steps):
-        row = make(step, i, len(steps), cb)
+    for k, r in enumerate(table):
+        if r.kind == "hold":
+            row = row_hold(steps, r, k, len(table), cb, style)
+        else:
+            row = make(steps[r.start], r.start, k, len(table), cb, r.depth)
         listbox.append(row)
-        make_reorderable(listbox, row, i, cb.move)
+        make_reorderable(listbox, row, k, cb.move)
 
 
 # ---- simplify menu ------------------------------------------------------------------------------

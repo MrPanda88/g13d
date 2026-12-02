@@ -3,32 +3,27 @@
 Lookup order, first hit wins:
   Steam game (rule steam_app_<id>, or the SteamAppId of the running process):
     1. the icon Steam installed with the game's desktop shortcut (hicolor steam_icon_<id>)
-    2. the game's client icon: hash from Steam's local appinfo.vdf cache (else api.steamcmd.net),
-       .ico from Steam's local cache (else Steam's CDN)
+    2. the game's client icon: hash from Steam's local appinfo.vdf cache, .ico (else the library icon) from Steam's
+       local cache
   Any application:
     3. the Icon= of the desktop entry whose id, StartupWMClass or executable matches the rule
 
-Blocking (files + network with a short timeout): call it from a thread or an executor.
+Local files only: g13d never goes on the network. Blocking (file reads): call it from a thread or an executor.
 """
 from __future__ import annotations
 
 import configparser
 import io
-import json
 import logging
 import os
 import re
-import shutil
 import struct
-import urllib.request
 from pathlib import Path
+
+from .private import copy_private, private_dir, write_private
 
 log = logging.getLogger(__name__)
 
-TIMEOUT = 6.0
-STEAM_CDN = ("https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps/{appid}/{hash}.{ext}",
-             "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/{appid}/{hash}.{ext}")
-STEAMCMD_API = "https://api.steamcmd.net/v1/info/{appid}"
 _STEAM_RULE = re.compile(r"steam_app_(\d+)", re.IGNORECASE)
 
 
@@ -38,19 +33,56 @@ def steam_appid(rule: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
+STEAM_VARS = (b"SteamAppId=", b"SteamGameId=")
+
+
 def process_steam_appid(pid: int) -> int | None:
     """SteamAppId / SteamGameId from a process environment: Steam sets it for native and Proton games."""
     try:
-        env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        found = environ_numbers(Path(f"/proc/{pid}/environ"), STEAM_VARS)
     except OSError:
         return None
-    for var in (b"SteamAppId=", b"SteamGameId="):
-        for item in env:
-            if item.startswith(var) and item[len(var):].isdigit():
-                appid = int(item[len(var):])
-                if appid:
-                    return appid
+    for var in STEAM_VARS:
+        if found.get(var):
+            return found[var]
     return None
+
+
+def environ_numbers(path: Path, names: tuple[bytes, ...], chunk: int = 4096) -> dict[bytes, int]:
+    """The numeric `NAME=` variables of an environ file, read block by block: any other variable is dropped as soon
+    as it cannot be one of `names`, so the rest of the environment (tokens...) is never kept in memory."""
+    found: dict[bytes, int] = {}
+    buf, skip = b"", False
+
+    def possible(entry: bytes) -> bool:
+        for n in names:
+            if entry.startswith(n):
+                value = entry[len(n):]
+                return len(value) <= 20 and (not value or value.isdigit())
+            if n.startswith(entry):
+                return True
+        return False
+
+    def take(entry: bytes) -> None:
+        for n in names:
+            if entry.startswith(n) and entry[len(n):].isdigit():
+                found[n] = int(entry[len(n):])
+
+    with path.open("rb") as f:
+        while block := f.read(chunk):
+            parts = block.split(b"\0")
+            for i, part in enumerate(parts):
+                if not skip:
+                    buf += part
+                    if not possible(buf):
+                        buf, skip = b"", True
+                if i < len(parts) - 1:          # this part ends a variable
+                    if not skip:
+                        take(buf)
+                    buf, skip = b"", False
+    if buf and not skip:
+        take(buf)
+    return found
 
 
 def is_auto_icon(icon: str, icons_dir: Path) -> bool:
@@ -58,7 +90,7 @@ def is_auto_icon(icon: str, icons_dir: Path) -> bool:
     return not icon or Path(icon).parent == icons_dir
 
 
-def find_icon(rule: str, icons_dir: Path, appid: int | None = None, network: bool = True) -> str:
+def find_icon(rule: str, icons_dir: Path, appid: int | None = None) -> str:
     """Path of a copy under icons_dir (or a themed icon name), "" when nothing was found."""
     rule = rule.strip()
     appid = appid or steam_appid(rule)
@@ -67,7 +99,7 @@ def find_icon(rule: str, icons_dir: Path, appid: int | None = None, network: boo
         found = _themed_icon_file(f"steam_icon_{appid}")
         if found:
             return _keep(found, icons_dir, stem)
-        data = _steam_client_icon(appid, network)
+        data = _steam_client_icon(appid)
         if data:
             return _save_ico(data, icons_dir, stem)
     if rule and "*" not in rule:
@@ -86,11 +118,11 @@ def _safe(name: str) -> str:
 
 
 def _keep(src: Path, icons_dir: Path, stem: str) -> str:
-    icons_dir.mkdir(parents=True, exist_ok=True)
+    private_dir(icons_dir)
     dest = icons_dir / f"{stem}{src.suffix.lower()}"
     if src.suffix.lower() == ".ico":
         return _save_ico(src.read_bytes(), icons_dir, stem)
-    shutil.copyfile(src, dest)
+    copy_private(src, dest)
     return str(dest)
 
 
@@ -102,9 +134,11 @@ def _save_ico(data: bytes, icons_dir: Path, stem: str) -> str:
         if im.format == "ICO":
             im.size = max(im.info.get("sizes", {im.size}))
             im.load()
-        icons_dir.mkdir(parents=True, exist_ok=True)
+        private_dir(icons_dir)
         dest = icons_dir / f"{stem}.png"
-        im.convert("RGBA").save(dest)
+        out = io.BytesIO()
+        im.convert("RGBA").save(out, "PNG")
+        write_private(dest, out.getvalue())
     except Exception as exc:  # noqa: BLE001 - truncated download, unknown format, ...
         log.warning("icon %s: unreadable image: %s", stem, exc)
         return ""
@@ -195,59 +229,65 @@ def _steam_roots() -> list[Path]:
     return out
 
 
-def _steam_client_icon(appid: int, network: bool) -> bytes | None:
+def _norm(name: str) -> str:
+    return re.sub(r"[^0-9a-z]", "", name.casefold())
+
+
+def _steam_libraries() -> list[Path]:
+    """steamapps folders of every Steam library (libraryfolders.vdf), the default one first."""
+    out: list[Path] = []
+    for root in _steam_roots():
+        out.append(root / "steamapps")
+        try:
+            text = (root / "steamapps" / "libraryfolders.vdf").read_text(errors="replace")
+        except OSError:
+            continue
+        out += [Path(m) / "steamapps" for m in re.findall(r'"path"\s+"([^"]+)"', text)]
+    seen: list[Path] = []
+    for lib in out:
+        if lib.is_dir() and lib.resolve() not in [s.resolve() for s in seen]:
+            seen.append(lib)
+    return seen
+
+
+def steam_appid_for(names: list[str]) -> int | None:
+    """The Steam app of an installed game known by its folder or its title (an imported profile): its appmanifest's
+    installdir or name equals one of `names` (letters and digits compared, case ignored). A game that is not
+    installed is not found: the user links it by hand."""
+    wanted = [_norm(n) for n in names if _norm(n)]
+    if not wanted:
+        return None
+    for lib in _steam_libraries():
+        for manifest in lib.glob("appmanifest_*.acf"):
+            try:
+                text = manifest.read_text(errors="replace")
+            except OSError:
+                continue
+            fields = dict(re.findall(r'"(appid|name|installdir)"\s+"([^"]*)"', text))
+            if fields.get("appid", "").isdigit() and {_norm(fields.get("installdir", "")), _norm(fields.get("name", ""))} & set(wanted):
+                return int(fields["appid"])
+    return None
+
+
+def _steam_client_icon(appid: int) -> bytes | None:
     hashes: dict[str, str] = {}
     for root in _steam_roots():
         common = read_appinfo_common(root / "appcache" / "appinfo.vdf", appid)
         if common:
             hashes = {k: str(common.get(k, "")) for k in ("clienticon", "icon")}
             break
-    if not hashes.get("clienticon") and network:
-        hashes = _steamcmd_hashes(appid) or hashes
     clienticon, icon = hashes.get("clienticon", ""), hashes.get("icon", "")
     if clienticon:
         for root in _steam_roots():
             f = root / "steam" / "games" / f"{clienticon}.ico"
             if f.is_file():
                 return f.read_bytes()
-        if network and (data := _cdn(appid, clienticon, "ico")):
-            return data
     if icon:                      # 32×32 library icon: better than nothing
         for root in _steam_roots():
             f = root / "appcache" / "librarycache" / str(appid) / f"{icon}.jpg"
             if f.is_file():
                 return f.read_bytes()
-        if network:
-            return _cdn(appid, icon, "jpg")
     return None
-
-
-def _fetch(url: str) -> bytes | None:
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "g13d"})
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:  # noqa: S310 - fixed https URLs
-            return r.read()
-    except Exception as exc:  # noqa: BLE001 - offline, 404, timeout, ...
-        log.info("icon lookup: %s: %s", url, exc)
-        return None
-
-
-def _cdn(appid: int, hash_: str, ext: str) -> bytes | None:
-    if not re.fullmatch(r"[0-9a-f]{40}", hash_):
-        return None
-    for url in STEAM_CDN:
-        if data := _fetch(url.format(appid=appid, hash=hash_, ext=ext)):
-            return data
-    return None
-
-
-def _steamcmd_hashes(appid: int) -> dict[str, str] | None:
-    raw = _fetch(STEAMCMD_API.format(appid=appid))
-    try:
-        common = json.loads(raw)["data"][str(appid)]["common"] if raw else None
-    except (ValueError, KeyError, TypeError):
-        return None
-    return {k: str(common.get(k, "")) for k in ("clienticon", "icon")} if isinstance(common, dict) else None
 
 
 # ---- Steam appinfo.vdf (binary KeyValues cache of every app the client knows) ------------------------

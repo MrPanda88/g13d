@@ -1,9 +1,15 @@
-"""Pure helpers of the macro editor: matching press/release pairs, changing a key, undo/redo history."""
+"""Pure helpers of the macro editor: matching press/release pairs, changing a key, undo/redo history, the rows of
+the step list (a press and its release as one Hold row) and the operations on blocks of rows."""
 from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass
 
 from g13d.hw.names import MODIFIERS
 
+from . import tomlout
 from .macro import Step
+from .model import ConfigError
 
 
 def partner(steps: list[Step], i: int) -> int | None:
@@ -110,3 +116,100 @@ def merge_taps(steps: list[Step]) -> list[Step]:
         else:
             out.append(s)
     return out
+
+
+# ---- rows of the editor: a press and its release shown as one "Hold" row -----------------------------
+@dataclass(frozen=True)
+class Row:
+    """One row of the step list. A hold row stands for a press, everything up to its release, and the release;
+    the key steps pressed meanwhile get rows of their own under it (depth + 1). A hold with only waits inside
+    folds them into its duration."""
+    kind: str               # "step" | "hold"
+    start: int              # first step index (the press, for a hold)
+    end: int                # last step index (the release, for a hold)
+    depth: int = 0
+    ms: int = 0             # hold: total wait while held
+    keys_inside: bool = False
+
+    @property
+    def indices(self) -> range:
+        return range(self.start, self.end + 1)
+
+
+def _nested(steps: list[Step], i: int, r: int) -> bool:
+    """Every press / release between i and r has its partner between them too (a hold can then hold them)."""
+    for j in range(i + 1, r):
+        if steps[j].kind in ("press", "release"):
+            p = partner(steps, j)
+            if p is None or not i < p < r:
+                return False
+    return True
+
+
+def rows(steps: list[Step]) -> list[Row]:
+    out: list[Row] = []
+
+    def walk(a: int, b: int, depth: int) -> None:
+        i = a
+        while i < b:
+            s = steps[i]
+            r = partner(steps, i) if s.kind == "press" else None
+            if r is not None and r < b and _nested(steps, i, r):
+                inner = steps[i + 1:r]
+                keys = any(t.kind != "delay" for t in inner)
+                out.append(Row("hold", i, r, depth, sum(t.ms for t in inner if t.kind == "delay"), keys))
+                if keys:
+                    walk(i + 1, r, depth + 1)
+                i = r + 1
+                continue
+            out.append(Row("step", i, i, depth))
+            i += 1
+    walk(0, len(steps), 0)
+    return out
+
+
+def selected_indices(table: list[Row], selected: list[int]) -> list[int]:
+    """Step indices of the selected rows (a hold row brings its whole block), in order."""
+    return sorted({i for k in selected for i in table[k].indices})
+
+
+def remove_rows(steps: list[Step], table: list[Row], selected: list[int]) -> list[Step]:
+    gone = set(selected_indices(table, selected))
+    return [s for i, s in enumerate(steps) if i not in gone]
+
+
+def move_row(steps: list[Step], table: list[Row], src: int, dest: int) -> list[Step]:
+    """Row `src` (and its block) moved to where row `dest` is: after it when moving down, before it when moving up.
+    A row moved into its own block does not move."""
+    a, b = table[src].start, table[src].end
+    d0, d1 = table[dest].start, table[dest].end
+    if src == dest or a <= d0 <= b:
+        return list(steps)
+    block = steps[a:b + 1]
+    rest = steps[:a] + steps[b + 1:]
+    at = d1 + 1 - len(block) if dest > src else d0
+    return rest[:at] + block + rest[at:]
+
+
+def set_hold_ms(steps: list[Step], row: Row, ms: int) -> list[Step]:
+    """A hold with only waits inside: one wait of `ms` (none for 0)."""
+    return steps[:row.start + 1] + ([Step.delay(ms)] if ms else []) + steps[row.end:]
+
+
+# ---- clipboard: steps as text, so they can be pasted into another macro (or shared) ---------------
+CLIPBOARD_HEADER = "# g13d macro steps\n"
+
+
+def steps_to_text(steps: list[Step]) -> str:
+    return CLIPBOARD_HEADER + tomlout.dumps({"steps": [s.to_toml() for s in steps]})
+
+
+def steps_from_text(text: str) -> list[Step] | None:
+    """Steps copied by steps_to_text (or written by hand the same way), None when the text is not that."""
+    try:
+        raw = tomllib.loads(text).get("steps")
+        if not isinstance(raw, list) or not raw:
+            return None
+        return [Step.from_toml(d) for d in raw]
+    except (tomllib.TOMLDecodeError, ConfigError, AttributeError):
+        return None

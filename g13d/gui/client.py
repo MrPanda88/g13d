@@ -148,7 +148,7 @@ class DaemonClient(GObject.Object):
         self._call("SetLockedProfile", GLib.Variant("(s)", (name,)))
 
     def list_apps(self, callback) -> None:
-        """callback(list of dicts with key / label / title / pid / ids), [] when unavailable."""
+        """callback(list of dicts with key / label / ids / steam_appid), [] when unavailable."""
         if self._proxy is None or not self.available:
             callback([])
             return

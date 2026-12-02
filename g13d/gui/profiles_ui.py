@@ -42,6 +42,7 @@ def profile_menu(name: str, is_default: bool, is_locked: bool = False, horizonta
     s2 = Gio.Menu()
     s2.append("Rename…", "profile.rename")
     s2.append("Duplicate", "profile.duplicate")
+    s2.append("Export…", "profile.export")
     s2.append("Choose icon…", "profile.icon")
     s2.append("Find icon", "profile.icon-find")
     s2.append("Remove icon", "profile.icon-clear")
@@ -67,7 +68,7 @@ class _ContextMenu:
         self.popover.set_parent(host)
         self.popover.set_has_arrow(False)
         group = Gio.SimpleActionGroup()
-        for cmd in ("activate", "lock", "default", "rename", "duplicate", "icon", "icon-find", "icon-clear", "app", "delete",
+        for cmd in ("activate", "lock", "default", "rename", "duplicate", "export", "icon", "icon-find", "icon-clear", "app", "delete",
                     "move-up", "move-down"):
             a = Gio.SimpleAction.new(cmd, None)
             a.connect("activate", lambda _a, _p, c=cmd: self._run(c))

@@ -133,6 +133,86 @@ async def cmd_watch(args) -> None:
     await asyncio.Event().wait()
 
 
+async def _reload_if_running() -> None:
+    try:
+        bus = await MessageBus().connect()
+        intro = await bus.introspect(BUS_NAME, OBJECT_PATH)
+        await bus.get_proxy_object(BUS_NAME, OBJECT_PATH, intro).get_interface(INTERFACE).call_reload_config()
+    except Exception:  # noqa: BLE001 - no daemon (or no session bus): it reads the files when it starts
+        pass
+
+
+def cmd_export(args) -> None:
+    from pathlib import Path
+
+    from g13d.config.loader import ConfigStore
+    from g13d.config.transfer import export_profiles
+    store = ConfigStore()
+    profiles = store.load_profiles()
+    missing = [n for n in args.profiles if n not in profiles]
+    if missing:
+        sys.exit(f"no profile named {', '.join(missing)} (g13ctl profiles lists them)")
+    chosen = [profiles[n] for n in args.profiles] if args.profiles else list(profiles.values())
+    out = Path(args.output)
+    export_profiles(chosen, out if out.suffix.lower() == ".zip" else out.with_name(out.name + ".zip"),
+                    store.load_library(), store.load_macros(), store.icons_dir)
+    print(f"exported {len(chosen)} profile(s): {', '.join(p.name for p in chosen)}")
+
+
+def cmd_find(args) -> None:
+    from g13d.config.loader import ConfigStore
+    from g13d.config.model import order_profiles
+    from g13d.config.search import find_bindings
+    store = ConfigStore()
+    profiles = store.load_profiles()
+    ordered = [profiles[n] for n in order_profiles(profiles, store.load_settings().profile_order)]
+    hits = find_bindings(ordered, store.load_library(), " ".join(args.text))
+    if not hits:
+        sys.exit(f"no key does “{' '.join(args.text)}” in any profile")
+    width = max(len(h.profile) for h in hits)
+    for h in hits:
+        what = h.action.describe()
+        print(f"{h.profile:<{width}}  M{h.mode}  {h.control:<15} {h.label}" + (f"  ({what})" if what != h.label else ""))
+
+
+def cmd_import(args) -> None:
+    from pathlib import Path
+
+    from g13d.config.appicons import find_icon, steam_appid_for
+    from g13d.config.loader import ConfigStore
+    from g13d.config.transfer import TransferError, read_file, review, save_incoming, unique_profile_name
+    store = ConfigStore()
+    store.ensure_defaults()
+    taken = set(store.load_profiles())
+    failed = False
+    for f in args.files:
+        try:
+            items = read_file(Path(f))
+        except TransferError as e:
+            print(f"skipped {e}", file=sys.stderr)
+            failed = True
+            continue
+        for item in items:
+            name = item.profile.name if args.replace else unique_profile_name(item.profile.name, taken)
+            taken.add(name)
+            if not item.profile.app and item.steam_names:
+                appid = steam_appid_for(item.steam_names)
+                if appid is not None:
+                    item.profile.app = f"steam_app_{appid}"
+            prof = save_incoming(store, item, name)
+            if prof.app and not prof.icon:
+                prof.icon = find_icon(prof.app, store.icons_dir)
+                store.save_profile(prof)
+            print(f"imported {name}" + (f" (linked to {prof.app})" if prof.app else ""))
+            for note in review(prof):
+                print(f"  check: {note}")
+            for w in item.warnings:
+                print(f"  left out: {w}")
+    asyncio.run(_reload_if_running())
+    if failed:
+        sys.exit(1)
+
+
 def cmd_diagnose(args) -> None:
     from g13d.hw.discover import diagnose, find_g13
     paths = find_g13()
@@ -173,6 +253,14 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("reload", help="reload configuration files").set_defaults(fn=cmd_reload)
     sub.add_parser("watch", help="print key events and state changes").set_defaults(fn=cmd_watch)
     sub.add_parser("diagnose", help="check the kernel side without the daemon").set_defaults(fn=cmd_diagnose)
+    p = sub.add_parser("find", help="which key does it? search the bindings of every profile (name, key, macro)")
+    p.add_argument("text", nargs="+"); p.set_defaults(fn=cmd_find)
+    p = sub.add_parser("export", help="export profiles to a zip file (all of them when none is named)")
+    p.add_argument("output"); p.add_argument("profiles", nargs="*"); p.set_defaults(fn=cmd_export)
+    p = sub.add_parser("import", help="import profiles: g13d zip exports or profile .toml files, Logitech Gaming Software .xml")
+    p.add_argument("files", nargs="+")
+    p.add_argument("--replace", action="store_true", help="replace profiles of the same name (default: import under a new name)")
+    p.set_defaults(fn=cmd_import)
     args = ap.parse_args(argv)
     try:
         if asyncio.iscoroutinefunction(args.fn):

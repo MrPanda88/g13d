@@ -1,5 +1,7 @@
-// g13d focus tracker: exports the focused window on the session bus for the g13d daemon.
+// g13d focus tracker: tells the g13d daemon which window is focused.
 // Object /org/g13d/Shell on gnome-shell's connection (destination org.gnome.Shell), interface org.g13d.Shell.
+// Private to the daemon: the methods answer only the owner of org.g13d, FocusChanged is sent to it alone (not
+// broadcast), and window titles are never sent (rules match application ids, not titles).
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Shell from 'gi://Shell';
@@ -16,6 +18,9 @@ const IFACE = `
 </node>`;
 
 const OBJECT_PATH = '/org/g13d/Shell';
+const IFACE_NAME = 'org.g13d.Shell';
+const DAEMON = 'org.g13d';
+const VERSION = 2;
 
 function str(s) {
     return GLib.Variant.new_string(s ?? '');
@@ -33,7 +38,6 @@ function describe(win) {
     return {
         'wm_class': str(win.get_wm_class()),
         'wm_class_instance': str(win.get_wm_class_instance()),
-        'title': str(win.get_title()),
         'pid': GLib.Variant.new_int32(win.get_pid() ?? 0),
         'app_id': str(app ? app.get_id() : ''),
         'app_name': str(app ? app.get_name() : ''),
@@ -61,14 +65,38 @@ export default class G13dFocusExtension extends Extension {
     }
 
     get Version() {
-        return 1;
+        return VERSION;
     }
 
-    GetFocus() {
-        return describe(global.display.focus_window);
+    // Answer `invocation` with reply() when it comes from the g13d daemon, refuse anyone else.
+    _forDaemon(invocation, reply) {
+        Gio.DBus.session.call('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+            'GetNameOwner', new GLib.Variant('(s)', [DAEMON]), new GLib.VariantType('(s)'),
+            Gio.DBusCallFlags.NONE, -1, null, (conn, res) => {
+                let owner = '';
+                try {
+                    [owner] = conn.call_finish(res).deepUnpack();
+                } catch (_e) {
+                    owner = '';
+                }
+                if (owner && owner === invocation.get_sender()) {
+                    invocation.return_value(reply());
+                } else {
+                    invocation.return_dbus_error('org.freedesktop.DBus.Error.AccessDenied',
+                        'only the g13d daemon may ask which windows are open');
+                }
+            });
     }
 
-    ListWindows() {
+    GetFocusAsync(_params, invocation) {
+        this._forDaemon(invocation, () => new GLib.Variant('(a{sv})', [describe(global.display.focus_window)]));
+    }
+
+    ListWindowsAsync(_params, invocation) {
+        this._forDaemon(invocation, () => new GLib.Variant('(aa{sv})', [this._windows()]));
+    }
+
+    _windows() {
         const seen = new Set();
         const out = [];
         for (const actor of global.get_window_actors()) {
@@ -88,6 +116,12 @@ export default class G13dFocusExtension extends Extension {
     _emit() {
         if (!this._dbus)
             return;
-        this._dbus.emit_signal('FocusChanged', new GLib.Variant('(a{sv})', [describe(global.display.focus_window)]));
+        try {
+            // unicast to the daemon: other clients of the session bus do not see the focus history
+            Gio.DBus.session.emit_signal(DAEMON, OBJECT_PATH, IFACE_NAME, 'FocusChanged',
+                new GLib.Variant('(a{sv})', [describe(global.display.focus_window)]));
+        } catch (_e) {
+            // daemon not running
+        }
     }
 }

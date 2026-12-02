@@ -57,3 +57,61 @@ def test_merge_taps_keeps_modifiers_mouse_and_long_holds():
     walk = [Step.press("KEY_W"), Step.delay(300), Step.tap("KEY_SPACE"), Step.delay(300), Step.release("KEY_W")]
     assert merge_taps(walk) == walk
     assert merge_taps([Step.press("KEY_A")]) == [Step.press("KEY_A")]
+
+
+# ---- hold rows ---------------------------------------------------------------------------------
+from g13d.config.macro_edit import move_row, remove_rows, rows, selected_indices, set_hold_ms  # noqa: E402
+
+P, R, T, D = Step.press, Step.release, Step.tap, Step.delay
+
+
+def test_rows_group_press_and_release():
+    steps = [P("KEY_RIGHTSHIFT"), D(140), R("KEY_RIGHTSHIFT")]
+    [hold] = rows(steps)
+    assert (hold.kind, hold.start, hold.end, hold.ms, hold.keys_inside) == ("hold", 0, 2, 140, False)
+    # keys pressed meanwhile get rows of their own under the hold
+    steps = [P("KEY_LEFTSHIFT"), T("KEY_A"), D(50), T("KEY_B"), R("KEY_LEFTSHIFT"), T("KEY_C")]
+    t = rows(steps)
+    assert [(r.kind, r.start, r.end, r.depth) for r in t] == [
+        ("hold", 0, 4, 0), ("step", 1, 1, 1), ("step", 2, 2, 1), ("step", 3, 3, 1), ("step", 5, 5, 0)]
+    assert t[0].ms == 50 and t[0].keys_inside
+
+
+def test_rows_nested_and_overlapping():
+    nested = [P("KEY_LEFTCTRL"), P("KEY_LEFTSHIFT"), T("KEY_T"), R("KEY_LEFTSHIFT"), R("KEY_LEFTCTRL")]
+    assert [(r.kind, r.depth) for r in rows(nested)] == [("hold", 0), ("hold", 1), ("step", 2)]
+    # overlapping keys (fast typing) cannot be held one by the other: plain rows, except what nests
+    overlap = [P("KEY_T"), P("KEY_E"), R("KEY_T"), R("KEY_E")]
+    assert [r.kind for r in rows(overlap)] == ["step"] * 4
+    lone = [P("KEY_A"), T("KEY_B")]                                   # a press never released
+    assert [r.kind for r in rows(lone)] == ["step", "step"]
+
+
+def test_block_operations():
+    steps = [T("KEY_X"), P("KEY_LEFTSHIFT"), T("KEY_A"), R("KEY_LEFTSHIFT"), T("KEY_Y")]
+    t = rows(steps)                       # X, hold(1..3), A, Y
+    assert selected_indices(t, [1]) == [1, 2, 3]
+    assert selected_indices(t, [0, 3]) == [0, 4]
+    assert remove_rows(steps, t, [1]) == [T("KEY_X"), T("KEY_Y")]
+    # move the hold block down past Y, then X into the hold, then the hold onto its own key (no move)
+    assert move_row(steps, t, 1, 3) == [T("KEY_X"), T("KEY_Y"), P("KEY_LEFTSHIFT"), T("KEY_A"), R("KEY_LEFTSHIFT")]
+    assert move_row(steps, t, 0, 2) == [P("KEY_LEFTSHIFT"), T("KEY_A"), T("KEY_X"), R("KEY_LEFTSHIFT"), T("KEY_Y")]
+    assert move_row(steps, t, 1, 2) == steps
+    assert move_row(steps, t, 3, 1) == [T("KEY_X"), T("KEY_Y"), P("KEY_LEFTSHIFT"), T("KEY_A"), R("KEY_LEFTSHIFT")]
+
+
+def test_set_hold_ms():
+    steps = [P("KEY_A"), D(30), D(20), R("KEY_A")]
+    [hold] = rows(steps)
+    assert hold.ms == 50
+    assert set_hold_ms(steps, hold, 200) == [P("KEY_A"), D(200), R("KEY_A")]
+    assert set_hold_ms(steps, hold, 0) == [P("KEY_A"), R("KEY_A")]
+
+
+def test_clipboard_text_roundtrip():
+    from g13d.config.macro_edit import steps_from_text, steps_to_text
+    steps = [P("KEY_LEFTSHIFT"), T("KEY_A"), D(40), R("KEY_LEFTSHIFT")]
+    assert steps_from_text(steps_to_text(steps)) == steps
+    assert steps_from_text("hello") is None
+    assert steps_from_text("steps = []") is None
+    assert steps_from_text('steps = [{ jump = "KEY_A" }]') is None

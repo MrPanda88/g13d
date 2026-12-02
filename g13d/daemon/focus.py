@@ -1,8 +1,10 @@
 """Which window has the focus, as told by the g13d GNOME Shell extension over the session bus.
 
 The extension (g13d/data/gnome-shell/g13d@g13d.org) exports org.g13d.Shell at /org/g13d/Shell on
-gnome-shell's connection: GetFocus(), ListWindows() and the FocusChanged signal. Other desktops can
-provide the same interface; without it, per-application profiles simply stay off.
+gnome-shell's connection: GetFocus(), ListWindows() and the FocusChanged signal. Since version 2 it answers only
+the owner of org.g13d, sends FocusChanged to it alone and never sends window titles; a version 1 extension still
+works (its `title` is ignored). Other desktops can provide the same interface; without it, per-application profiles
+simply stay off.
 """
 from __future__ import annotations
 
@@ -30,8 +32,7 @@ RETRY = 20.0            # seconds between attempts when the extension is not the
 class FocusInfo:
     wm_class: str = ""
     wm_class_instance: str = ""
-    title: str = ""
-    pid: int = 0
+    pid: int = 0                # only to read the process name and SteamAppId; never passed on
     app_id: str = ""
     app_name: str = ""
     sandboxed_app_id: str = ""
@@ -44,7 +45,7 @@ class FocusInfo:
         def g(k: str, default=""):
             v = d.get(k, default)
             return getattr(v, "value", v)
-        info = cls(wm_class=str(g("wm_class")), wm_class_instance=str(g("wm_class_instance")), title=str(g("title")),
+        info = cls(wm_class=str(g("wm_class")), wm_class_instance=str(g("wm_class_instance")),
                    pid=int(g("pid", 0) or 0), app_id=str(g("app_id")), app_name=str(g("app_name")),
                    sandboxed_app_id=str(g("sandboxed_app_id")), gtk_app_id=str(g("gtk_app_id")))
         info.process = process_name(info.pid)
@@ -73,7 +74,7 @@ class FocusInfo:
 
     @property
     def label(self) -> str:
-        return self.app_name or self.wm_class or self.process or self.title or "?"
+        return self.app_name or self.wm_class or self.process or "?"
 
     def matches(self, rule: str) -> bool:
         """rule: an identifier (case-insensitive), or a glob such as steam_app_*."""

@@ -59,10 +59,10 @@ def test_steam_icon_from_local_cache(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_DATA_HOME", str(home / ".local/share"))
     monkeypatch.setenv("XDG_DATA_DIRS", str(tmp_path / "none"))
-    icon = appicons.find_icon("steam_app_7", tmp_path / "icons", network=False)
+    icon = appicons.find_icon("steam_app_7", tmp_path / "icons")
     assert icon == str(tmp_path / "icons" / "steam_7.png")
     assert Image.open(icon).size == (64, 64)
-    assert appicons.find_icon("steam_app_8", tmp_path / "icons", network=False) == ""
+    assert appicons.find_icon("steam_app_8", tmp_path / "icons") == ""
 
 
 def test_desktop_entry_icon(tmp_path, monkeypatch):
@@ -79,13 +79,24 @@ def test_desktop_entry_icon(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_DATA_DIRS", str(tmp_path / "none"))
     icons = tmp_path / "icons"
     for rule in ("org.example.Game", "gamewindow", "game-bin"):
-        icon = appicons.find_icon(rule, icons, network=False)
+        icon = appicons.find_icon(rule, icons)
         assert Image.open(icon).size == (256, 256), rule
-    assert appicons.find_icon("unknown", icons, network=False) == ""
-    assert appicons.find_icon("steam_app_*", icons, network=False) == ""
+    assert appicons.find_icon("unknown", icons) == ""
+    assert appicons.find_icon("steam_app_*", icons) == ""
 
 
 def test_is_auto_icon(tmp_path):
     assert appicons.is_auto_icon("", tmp_path)
     assert appicons.is_auto_icon(str(tmp_path / "steam_7.png"), tmp_path)
     assert not appicons.is_auto_icon("/home/me/Pictures/x.png", tmp_path)
+
+
+def test_environ_numbers_keeps_only_the_wanted_variables(tmp_path):
+    env = tmp_path / "environ"
+    secret = b"TOKEN=" + b"s" * 10000
+    env.write_bytes(b"\0".join([b"PATH=/usr/bin", secret, b"SteamAppId=1086940", b"SteamGameId=12x",
+                                b"SteamAppIdX=5", b"SteamGameId=99"]) + b"\0")
+    found = appicons.environ_numbers(env, appicons.STEAM_VARS, chunk=7)       # tiny blocks: variables span reads
+    assert found == {b"SteamAppId=": 1086940, b"SteamGameId=": 99}
+    env.write_bytes(b"A=1\0SteamGameId=42")                                  # no final NUL
+    assert appicons.environ_numbers(env, appicons.STEAM_VARS) == {b"SteamGameId=": 42}

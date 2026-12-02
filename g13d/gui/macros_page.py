@@ -14,7 +14,8 @@ from gi.repository import Adw, Gdk, Gio, GLib, Graphene, Gtk  # noqa: E402
 
 from g13d.config.scope import ProfileScope  # noqa: E402
 from g13d.config.macro import MAX_COUNT, REPEAT_MODES, Macro, Step  # noqa: E402
-from g13d.config.macro_edit import History, partner, replace_key  # noqa: E402
+from g13d.config.macro_edit import (History, Row, move_row, partner, remove_rows, replace_key, rows,  # noqa: E402
+                                    selected_indices, set_hold_ms, steps_from_text, steps_to_text)
 from g13d.config.model import MACRO_STYLES  # noqa: E402
 from g13d.engine.recorder import MacroRecorder  # noqa: E402
 from g13d.hw.names import MOUSE_BUTTONS  # noqa: E402
@@ -65,12 +66,14 @@ class MacroEditor(WidePage):
         self._style = style if style in MACRO_STYLES else "flow"
         self._on_style = on_style
         self._current: Macro | None = None
+        self._table: list[Row] = []             # the rows of the step list (a press + its release = one Hold row)
         self._updating = False
         self._recorder = MacroRecorder()
         self._before_record: list[Step] = []
         self._save_timer = 0
         self._pending_kind: str | None = None          # "Add step": waiting for the key to tap / press / release
         self._pending_key: int | None = None           # keycap clicked: waiting for the step's new key
+        self._wrap = (0, 0)                             # Hold a key around: first and last step it holds
         self._insert_at: int | None = None             # where new steps go (None: at the end); right-click a step
         self._history = History()
 
@@ -120,6 +123,8 @@ class MacroEditor(WidePage):
         self._record.add_css_class("destructive-action")
         self._record.connect("toggled", self._toggle_record)
         record.append(self._record)
+        record.append(info_button("Recorded keys are stored as plain text in your configuration (only your account can "
+                                  "read it) and go into profile exports: do not record passwords."))
         self._delays = Gtk.CheckButton(label="With delays", active=True, valign=Gtk.Align.CENTER)
         record.append(self._delays)
         self._replace = Gtk.CheckButton(label="Replace steps", active=True, valign=Gtk.Align.CENTER)
@@ -151,6 +156,14 @@ class MacroEditor(WidePage):
         hint = Gtk.Box(spacing=8, margin_top=4, margin_bottom=6)
         self._list_hint = Gtk.Label(css_classes=["dim-label", "caption"], wrap=True, xalign=0, hexpand=True)
         hint.append(self._list_hint)
+        # what can be done with the selected rows (also on the right-click menu and the keyboard)
+        self._sel_box = Gtk.Box(spacing=2, visible=False)
+        for label, fn in (("Copy", self._copy), ("Duplicate", self._duplicate), ("Hold a key around…", self._hold_around),
+                          ("Remove", self._delete_selected)):
+            b = Gtk.Button(label=label, css_classes=["flat", "caption"])
+            b.connect("clicked", lambda *_, f=fn: f())
+            self._sel_box.append(b)
+        hint.append(self._sel_box)
         self._at_end = Gtk.Button(label="Add at the end instead", css_classes=["flat", "caption"], visible=False)
         self._at_end.connect("clicked", lambda *_: self._set_insert_point(None))
         hint.append(self._at_end)
@@ -165,7 +178,11 @@ class MacroEditor(WidePage):
         self._hint_box = hint_box
         hint_box.set_visible(False)
         sg.add(hint_box)
+        # selection kept here, not by the list (its multiple mode adds a row on every click): click selects one row
+        # (again: none), Ctrl+click adds or removes one, Shift+click selects from the last one clicked
         self._steps = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE)
+        self._sel: set[int] = set()
+        self._anchor: int | None = None
         # the right-click menu lives on a box around the list: the list's rows are replaced on every change
         steps_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         steps_box.append(self._steps)
@@ -176,14 +193,24 @@ class MacroEditor(WidePage):
         menu = Gio.Menu()
         menu.append("Insert before…", "step.before")
         menu.append("Insert after…", "step.after")
+        clip = Gio.Menu()
+        clip.append("Copy", "step.copy")
+        clip.append("Cut", "step.cut")
+        clip.append("Paste after", "step.paste")
+        clip.append("Duplicate", "step.duplicate")
+        menu.append_section(None, clip)
+        hold = Gio.Menu()
+        hold.append("Hold a key around…", "step.wrap")
+        menu.append_section(None, hold)
         section = Gio.Menu()
         section.append("Remove", "step.remove")
         menu.append_section(None, section)
         self._row_menu.set_menu_model(menu)
         group = Gio.SimpleActionGroup()
-        for name, cb in (("before", lambda: self._insert_here(self._row_menu_index)),
-                         ("after", lambda: self._insert_here(self._row_menu_index + 1)),
-                         ("remove", lambda: self._remove(self._row_menu_index))):
+        for name, cb in (("before", lambda: self._insert_here(self._table[self._row_menu_index].start)),
+                         ("after", lambda: self._insert_here(self._table[self._row_menu_index].end + 1)),
+                         ("copy", self._copy), ("cut", self._cut), ("paste", self._paste),
+                         ("duplicate", self._duplicate), ("wrap", self._hold_around), ("remove", self._delete_selected)):
             a = Gio.SimpleAction.new(name, None)
             a.connect("activate", lambda _a, _p, f=cb: f())
             group.add_action(a)
@@ -191,6 +218,10 @@ class MacroEditor(WidePage):
         click = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
         click.connect("pressed", self._on_step_right_click)
         self._steps.add_controller(click)
+        # released, not pressed: dragging a row (to reorder it) does not select it
+        pick = Gtk.GestureClick(button=Gdk.BUTTON_PRIMARY)
+        pick.connect("released", self._on_step_click)
+        self._steps.add_controller(pick)
         self._empty = Gtk.Label(label="No steps yet. Press Record and type, or add steps by hand.",
                                 css_classes=["dim-label"], margin_top=12)
         sg.add(self._empty)
@@ -204,6 +235,12 @@ class MacroEditor(WidePage):
         for trigger, redo in (("<Control>z", False), ("<Control><Shift>z", True), ("<Control>y", True)):
             shortcuts.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string(trigger),
                                                     Gtk.CallbackAction.new(lambda *_a, r=redo: (self._undo_redo(r), True)[1])))
+        # on the selected rows; a text field with the focus keeps its own Ctrl+C / Ctrl+V / Delete
+        for trigger, fn in (("Delete", self._delete_selected), ("<Control>c", self._copy), ("<Control>x", self._cut),
+                            ("<Control>v", self._paste), ("<Control>d", self._duplicate),
+                            ("<Control>a", self._select_all), ("Escape", self._unselect)):
+            shortcuts.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string(trigger),
+                                                    Gtk.CallbackAction.new(lambda *_a, f=fn: self._busy() is False and f())))
         self.add_controller(shortcuts)
         self._update_record_tooltip()
         self.edit(None)
@@ -219,8 +256,20 @@ class MacroEditor(WidePage):
         menu = Gtk.MenuButton(label="Add step", tooltip_text="Add a step by hand")
         pop = Gtk.Popover()
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)
+        # where the step goes when a mark is set (Insert before / after), with the way back to the end: a click
+        # outside this popover would only close it
+        self._pop_mark = Gtk.Box(spacing=4, visible=False)
+        self._pop_mark_label = Gtk.Label(css_classes=["caption", "accent"], xalign=0, hexpand=True, wrap=True,
+                                         max_width_chars=26)
+        self._pop_mark.append(self._pop_mark_label)
+        end = Gtk.Button(label="At the end", css_classes=["flat", "caption"])
+        end.connect("clicked", lambda *_: (self._set_insert_point(None), self._update_pop_mark()))
+        self._pop_mark.append(end)
+        box.append(self._pop_mark)
+        pop.connect("show", lambda *_: self._update_pop_mark())
         box.append(Gtk.Label(label="Keyboard", css_classes=["caption", "dim-label"], xalign=0))
-        for kind, label in (("tap", "Tap a key…"), ("press", "Press a key…"), ("release", "Release a key…")):
+        for kind, label in (("tap", "Tap a key…"), ("press", "Press a key…"), ("release", "Release a key…"),
+                            ("hold", "Hold a key… (press, wait, release)")):
             b = Gtk.Button(label=label, css_classes=["flat"], halign=Gtk.Align.FILL)
             b.get_child().set_xalign(0)
             b.connect("clicked", lambda _b, k=kind: (pop.popdown(), self._add_key_step(k)))
@@ -234,9 +283,10 @@ class MacroEditor(WidePage):
         self._mouse_btn = Gtk.DropDown.new_from_strings([key_label(b) for b in MOUSE_BUTTONS])
         box.append(self._mouse_btn)
         row = Gtk.Box(spacing=4, homogeneous=True)
-        for kind, label in (("tap", "Click"), ("press", "Press"), ("release", "Release")):
+        for kind, label in (("tap", "Click"), ("press", "Press"), ("release", "Release"), ("hold", "Hold")):
             b = Gtk.Button(label=label)
-            b.connect("clicked", lambda _b, k=kind: (pop.popdown(), self._insert([Step(k, MOUSE_BUTTONS[self._mouse_btn.get_selected()])])))
+            b.connect("clicked", lambda _b, k=kind: (pop.popdown(), self._insert(
+                self._new_steps(k, MOUSE_BUTTONS[self._mouse_btn.get_selected()]))))
             row.append(b)
         box.append(row)
         pop.set_child(box)
@@ -389,18 +439,30 @@ class MacroEditor(WidePage):
         self._redo.set_sensitive(self._history.can_redo)
 
     def _render_steps(self) -> None:
+        # rebuilding the rows drops the focused one: GTK then scrolls the page to the top. Keep where it was.
+        adj = self.get_vadjustment()
+        keep = adj.get_value()
+
+        def restore() -> bool:
+            adj.set_value(min(keep, max(adj.get_upper() - adj.get_page_size(), 0)))
+            return False
+        GLib.idle_add(restore, priority=GLib.PRIORITY_LOW)
+        self._sel, self._anchor = set(), None
         steps = self._current.steps if self._current else []
         self._empty.set_visible(not steps)
         self._timeline.set_visible(self._style == "timeline" and bool(steps))
         self._timeline.set_steps(steps)
-        macro_steps.render(self._steps, steps, macro_steps.Callbacks(self._move, self._remove, self._set_delay,
-                                                                     self._ask_key), self._style)
+        self._table = rows(steps)
+        macro_steps.render(self._steps, steps, self._table,
+                           macro_steps.Callbacks(self._move, self._remove, self._set_delay, self._ask_key, self._set_hold),
+                           self._style)
         if self._insert_at is not None and steps:
-            # the mark: under the step before the insertion point, or over the first step
+            # the mark: under the last row that starts before the insertion point, or over the first row
             p = self._insert_at
-            row = self._steps.get_row_at_index(p - 1 if p else 0)
+            k = max((k for k, r in enumerate(self._table) if r.start <= p - 1), default=None) if p else None
+            row = self._steps.get_row_at_index(0 if k is None else k)
             if row is not None:
-                row.add_css_class("g13-insert-after" if p else "g13-insert-before")
+                row.add_css_class("g13-insert-before" if k is None else "g13-insert-after")
         self._update_list_hint()
         self._update_history_buttons()
         self._update_record_tooltip()
@@ -410,9 +472,17 @@ class MacroEditor(WidePage):
         self._list_hint_box.set_visible(bool(steps))
         p = self._insert_at
         self._at_end.set_visible(p is not None)
+        selected = self._selected_rows()
+        self._sel_box.set_visible(bool(selected))
+        if selected and p is None:
+            n = len(selected_indices(self._table, selected))
+            self._list_hint.set_label(f"{n} step{'s' if n > 1 else ''} selected (Ctrl+C, Ctrl+V pastes after, Ctrl+D, "
+                                      "Delete).")
+            self._list_hint.add_css_class("accent")
+            return
         if p is None:
-            self._list_hint.set_label("Drag to reorder. Right-click a step to insert before or after it, click a key "
-                                      "to change it.")
+            self._list_hint.set_label("Drag to reorder. Click to select (Shift or Ctrl for several), right-click for "
+                                      "more, click a key to change it.")
             self._list_hint.remove_css_class("accent")
             return
         where = ("before the first step" if p == 0 else "after the last step" if p >= len(steps)
@@ -425,11 +495,45 @@ class MacroEditor(WidePage):
         if row is None or self._recorder.recording:
             return
         self._row_menu_index = row.get_index()
+        if self._row_menu_index not in self._sel:      # the menu acts on the selection, or on the row clicked
+            self._select({self._row_menu_index}, anchor=self._row_menu_index)
         ok, pt = self._steps.compute_point(self._row_menu.get_parent(), Graphene.Point().init(x, y))
         rect = Gdk.Rectangle()
         rect.x, rect.y, rect.width, rect.height = int(pt.x if ok else x), int(pt.y if ok else y), 1, 1
         self._row_menu.set_pointing_to(rect)
         self._row_menu.popup()
+
+    def _on_step_click(self, gesture, n_press, _x, y) -> None:
+        row = self._steps.get_row_at_y(int(y))
+        if row is None or n_press != 1 or self._busy():
+            return
+        k = row.get_index()
+        state = gesture.get_current_event_state()
+        if state & Gdk.ModifierType.SHIFT_MASK and self._anchor is not None:
+            lo, hi = sorted((self._anchor, k))
+            self._select(set(range(lo, hi + 1)))
+        elif state & Gdk.ModifierType.CONTROL_MASK:
+            self._select(self._sel ^ {k}, anchor=k)
+        else:
+            self._select(set() if self._sel == {k} else {k}, anchor=k)
+
+    def _select(self, rows_: set[int], anchor: int | None = -1) -> None:
+        """Show `rows_` selected; the rows inside a selected Hold row are part of it and shown so too."""
+        self._sel = {k for k in rows_ if 0 <= k < len(self._table)}
+        if anchor != -1:
+            self._anchor = anchor
+        covered = set(selected_indices(self._table, sorted(self._sel)))
+        for k, r in enumerate(self._table):
+            row = self._steps.get_row_at_index(k)
+            if row is None:
+                continue
+            inside = k not in self._sel and set(r.indices) <= covered
+            for cls, on in (("g13-selected", k in self._sel), ("g13-selected-inside", inside)):
+                if on:
+                    row.add_css_class(cls)
+                else:
+                    row.remove_css_class(cls)
+        self._update_list_hint()
 
     def _set_insert_point(self, at: int | None) -> None:
         self._insert_at = at
@@ -452,21 +556,107 @@ class MacroEditor(WidePage):
         self._change(steps)
 
     def _move(self, src: int, dest: int) -> None:
-        if self._current is None:
+        """Row `src` (a Hold row with its whole block) to where row `dest` is."""
+        if self._current is None or not (0 <= src < len(self._table) and 0 <= dest < len(self._table)):
             return
-        s = list(self._current.steps)
-        if 0 <= src < len(s) and 0 <= dest < len(s) and src != dest:
-            s.insert(dest, s.pop(src))
-            self._change(s)
+        self._change(move_row(self._current.steps, self._table, src, dest))
 
-    def _remove(self, i: int) -> None:
+    def _remove(self, k: int) -> None:
+        self._remove_rows([k])
+
+    def _remove_rows(self, selected: list[int]) -> None:
+        if self._current is None or not selected:
+            return
+        gone = selected_indices(self._table, selected)
+        if self._insert_at is not None:
+            self._insert_at -= sum(1 for i in gone if i < self._insert_at)
+        self._change(remove_rows(self._current.steps, self._table, selected))
+
+    def _set_hold(self, k: int, ms: int) -> None:
+        """The duration of a Hold row without keys inside (its waits become one)."""
         if self._current is None:
             return
-        s = list(self._current.steps)
-        del s[i]
-        if self._insert_at is not None and i < self._insert_at:
-            self._insert_at -= 1
-        self._change(s)
+        steps = set_hold_ms(self._current.steps, self._table[k], ms)
+        # the same number of steps: the rows keep their indices, the spin keeps the focus
+        same = len(steps) == len(self._current.steps)
+        self._change(steps, tag=("hold", k) if same else None, render=not same)
+        if same:
+            self._table = rows(steps)
+
+    # ---- selection, clipboard -----------------------------------------------------
+    def _busy(self) -> bool:
+        """Recording, or waiting for a key: the keyboard belongs to that."""
+        return self._current is None or self._recorder.recording or self._pending_key is not None \
+            or self._pending_kind is not None
+
+    def _selected_rows(self) -> list[int]:
+        return sorted(self._sel)
+
+    def _selected_steps(self) -> list[Step]:
+        return [self._current.steps[i] for i in selected_indices(self._table, self._selected_rows())]
+
+    def _select_all(self) -> bool:
+        self._select(set(range(len(self._table))))
+        return True
+
+    def _unselect(self) -> bool:
+        if not self._selected_rows():
+            return False            # Esc then closes the editor (LGS layout)
+        self._select(set(), anchor=None)
+        return True
+
+    def _delete_selected(self) -> bool:
+        selected = self._selected_rows()
+        self._remove_rows(selected)
+        return bool(selected)
+
+    def _copy(self) -> bool:
+        steps = self._selected_steps() if self._current else []
+        if not steps:
+            return False
+        self.get_clipboard().set(steps_to_text(steps))
+        self._toast(f"Copied {len(steps)} step{'s' if len(steps) > 1 else ''}")
+        return True
+
+    def _cut(self) -> bool:
+        return self._copy() and self._delete_selected()
+
+    def _duplicate(self) -> bool:
+        selected = self._selected_rows()
+        if self._current is None or not selected:
+            return False
+        idx = selected_indices(self._table, selected)
+        self._insert_block(idx[-1] + 1, [self._current.steps[i] for i in idx])
+        return True
+
+    def _paste(self) -> bool:
+        """After the selection, else at the mark, else at the end; the pasted rows end up selected."""
+        if self._current is None:
+            return False
+
+        def done(clipboard, res):
+            try:
+                text = clipboard.read_text_finish(res)
+            except GLib.Error:
+                text = None
+            new = steps_from_text(text or "")
+            if new is None:
+                self._toast("Nothing to paste: copy steps of a macro first")
+                return
+            idx = selected_indices(self._table, self._selected_rows())
+            at = idx[-1] + 1 if idx else (len(self._current.steps) if self._insert_at is None else self._insert_at)
+            self._insert_block(at, new)
+        self.get_clipboard().read_text_async(None, done)
+        return True
+
+    def _insert_block(self, at: int, new: list[Step]) -> None:
+        steps = list(self._current.steps)
+        if self._insert_at is not None and at <= self._insert_at:
+            self._insert_at += len(new)         # the mark stays after what it was after (and after a paste at it)
+        steps[at:at] = new
+        self._change(steps)
+        # select what arrived
+        self._select({k for k, r in enumerate(self._table) if at <= r.start and r.end < at + len(new)})
 
     def _set_delay(self, i: int, ms: int) -> None:
         if self._current is None:
@@ -495,13 +685,39 @@ class MacroEditor(WidePage):
             self._do_save()
             self._client.run_macro(self._current.name)
 
+    def _update_pop_mark(self) -> None:
+        p = self._insert_at
+        steps = self._current.steps if self._current else []
+        self._pop_mark.set_visible(p is not None and bool(steps))
+        if p is not None:
+            where = ("before the first step" if p == 0 else "after the last step" if p >= len(steps)
+                     else f"between steps {p} and {p + 1}")
+            self._pop_mark_label.set_label(f"Goes {where}")
+
+    @staticmethod
+    def _new_steps(kind: str, key: str) -> list[Step]:
+        """What Add step inserts: one step, or a Hold (press, a wait to edit, release)."""
+        if kind == "hold":
+            return [Step.press(key), Step.delay(100), Step.release(key)]
+        return [Step(kind, key)]
+
     def _add_key_step(self, kind: str) -> None:
         if self._current is None:
             return
         self._pending_key = None
         self._pending_kind = kind
-        self._capture_hint.set_label(f"Press the key to {kind} (Esc is allowed)…")
+        what = {"hold": "hold down", "wrap": "hold down during the selected steps"}.get(kind, kind)
+        self._capture_hint.set_label(f"Press the key to {what} (Esc is allowed)…")
         self._hint_box.set_visible(True)
+
+    def _hold_around(self) -> bool:
+        """Hold a key during the selected steps (from the first to the last): asks for the key."""
+        idx = selected_indices(self._table, self._selected_rows()) if self._current else []
+        if not idx:
+            return False
+        self._wrap = (idx[0], idx[-1])
+        self._add_key_step("wrap")
+        return True
 
     def _ask_key(self, i: int) -> None:
         """Keycap clicked: the next key typed replaces it (and its press / release partner)."""
@@ -574,8 +790,15 @@ class MacroEditor(WidePage):
             if name is not None and self._current is not None:
                 if self._pending_key is not None:
                     self._change(replace_key(self._current.steps, self._pending_key, name))
+                elif self._pending_kind == "wrap":
+                    a, b = self._wrap
+                    steps = list(self._current.steps)
+                    steps[a:b + 1] = [Step.press(name), *steps[a:b + 1], Step.release(name)]
+                    if self._insert_at is not None and self._insert_at > a:
+                        self._insert_at += 1 if self._insert_at <= b else 2
+                    self._change(steps)
                 else:
-                    self._insert([Step(self._pending_kind, name)])
+                    self._insert(self._new_steps(self._pending_kind, name))
             self._cancel_capture()
             return True
         if self._recorder.recording:
